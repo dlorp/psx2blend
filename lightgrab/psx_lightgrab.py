@@ -67,7 +67,9 @@ def run_doctor():
         print("  [MISSING] PIL.ImageTk -> Debian/Ubuntu: sudo apt install"
               " python3-pil.imagetk (or: pip install --upgrade Pillow)")
     try:
-        import cv2, numpy as np, os as _os
+        import cv2
+        import numpy as np
+        import os as _os
         _os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
         import tempfile
         p = _os.path.join(tempfile.gettempdir(), "_lg_probe.exr")
@@ -94,12 +96,12 @@ def run_boost(argv):
     st = core.BuildSettings(hdr_strength=args.strength, sun_boost=args.sun,
                             exposure=args.exposure)
     hdr = core.boost_existing(args.boost, st)
-    core.save_hdr(hdr, args.out + ".hdr")
+    core.save_hdr(hdr, args.out + ".hdr")   # also writes _sh9.json
     if core.save_exr(hdr, args.out + ".exr"):
         print("wrote", args.out + ".exr")
     core.save_preview(hdr, args.out + "_preview.png")
     core.write_blender_script(args.out + ".hdr", args.out + "_blender_setup.py")
-    print("wrote", args.out + ".hdr")
+    print("wrote", args.out + ".hdr (+ _sh9.json)")
 
 
 def run_cli(argv):
@@ -441,7 +443,7 @@ def run_gui():
             def work():
                 try:
                     hdr = fn()
-                except Exception as e:
+                except Exception:
                     self.root.after(0, lambda: messagebox.showerror(
                         "Build failed", str(e)))
                     return
@@ -475,15 +477,15 @@ def run_gui():
             if not base:
                 return
             base = os.path.splitext(base)[0]
-            core.save_hdr(self.last_hdr, base + ".hdr")
+            core.save_hdr(self.last_hdr, base + ".hdr")   # also writes _sh9.json
             exr_ok = core.save_exr(self.last_hdr, base + ".exr")
             core.save_preview(self.last_hdr, base + "_preview.png")
             core.write_blender_script(base + ".hdr",
                                       base + "_blender_setup.py")
             extra = " + .exr" if exr_ok else ""
             self.status.set(
-                f"Exported {os.path.basename(base)}.hdr{extra}, preview, "
-                f"and blender_setup.py")
+                f"Exported {os.path.basename(base)}.hdr{extra}, _sh9.json, "
+                f"preview, and blender_setup.py")
 
         # ---------------- project save/load ---------------- #
         def save_project(self):
