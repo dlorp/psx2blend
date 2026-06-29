@@ -32,6 +32,7 @@ cycles per-camera props to camera data in 4.0; both are handled).
 
 import argparse
 import bpy
+import mathutils
 import os
 import sys
 import math
@@ -41,11 +42,12 @@ OBJ_PATH = None          # set to a path, or pass --obj on the command line
 OUT_PATH = None          # resolved in parse_args; None means derive from blend file
 SIZE = 2048              # equirect width; height = SIZE // 2
 EMISSION_GAIN = 1.0      # global multiplier on top of the PS1 2x modulation
+CAMERA_POS = None        # [X, Y, Z] world position; None = use 3D cursor
 
 
 def parse_args() -> None:
     """Parse CLI args passed after '--' (Blender convention)."""
-    global OBJ_PATH, OUT_PATH, SIZE, EMISSION_GAIN
+    global OBJ_PATH, OUT_PATH, SIZE, EMISSION_GAIN, CAMERA_POS
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser(
         prog="blender_psx_bake.py",
@@ -58,11 +60,15 @@ def parse_args() -> None:
                     help="Equirect width in pixels (height = size // 2)")
     ap.add_argument("--gain", type=float, default=EMISSION_GAIN,
                     help="Emission multiplier on top of the PS1 2x modulation")
+    ap.add_argument("--camera-pos", metavar=("X", "Y", "Z"), nargs=3, type=float,
+                    default=None,
+                    help="Panorama camera world position (overrides 3D cursor)")
     args = ap.parse_args(argv)
 
     OBJ_PATH = args.obj
     SIZE = args.size
     EMISSION_GAIN = args.gain
+    CAMERA_POS = args.camera_pos
 
     if args.out is not None:
         OUT_PATH = os.path.abspath(args.out)
@@ -97,8 +103,27 @@ def find_vertex_color_name(mesh_objects):
     return None
 
 
+def _transparency_boost(mat_name: str) -> float:
+    """Extra emission multiplier for PSX additive-blend materials.
+
+    The OBJ exporter prefixes MTL names with the PSX transparency mode.
+    Additive materials (fire, explosions, magic, glows) are pure light emitters —
+    for IBL they should be brighter, not semi-transparent.
+    """
+    if mat_name.startswith("B+F,"):    # full additive: src+dst, clamped
+        return 4.0
+    if mat_name.startswith("B+F/4,"):  # quarter additive: dst + src/4
+        return 2.0
+    return 1.0                         # B/2+F/2, B-F: no extra boost
+
+
 def ps1ify_material(mat, vcol_name, gain):
-    """Rebuild material as: Emission( texture * vertex_color * 2 * gain )."""
+    """Rebuild material as: Emission( texture * vertex_color * 2 * gain ).
+
+    Additive PSX blend modes (B+F, B+F/4) get an extra emission boost since
+    those polys are light sources in the scene, not semi-transparent surfaces.
+    Texture alpha is reconnected via a MixShader so sprite cutouts read correctly.
+    """
     mat.use_nodes = True
     nt = mat.node_tree
 
@@ -110,10 +135,10 @@ def ps1ify_material(mat, vcol_name, gain):
             break
 
     nt.nodes.clear()
-    out = nt.nodes.new("ShaderNodeOutputMaterial"); out.location = (600, 0)
-    emis = nt.nodes.new("ShaderNodeEmission");      emis.location = (400, 0)
-    emis.inputs["Strength"].default_value = 2.0 * gain   # PS1: 128 == 1.0
-    nt.links.new(emis.outputs["Emission"], out.inputs["Surface"])
+    out = nt.nodes.new("ShaderNodeOutputMaterial"); out.location = (700, 0)
+    emis = nt.nodes.new("ShaderNodeEmission");      emis.location = (480, 0)
+    boost = _transparency_boost(mat.name)
+    emis.inputs["Strength"].default_value = 2.0 * gain * boost   # PS1: 128 == 1.0
 
     mul = nt.nodes.new("ShaderNodeMix") if hasattr(bpy.types, "ShaderNodeMix") \
         else nt.nodes.new("ShaderNodeMixRGB")
@@ -128,16 +153,18 @@ def ps1ify_material(mat, vcol_name, gain):
         mul.inputs["Fac"].default_value = 1.0
         in_a, in_b, out_col = mul.inputs["Color1"], mul.inputs["Color2"], \
             mul.outputs["Color"]
-    mul.location = (180, 0)
+    mul.location = (240, 0)
     nt.links.new(out_col, emis.inputs["Color"])
 
     # texture leg
+    tex_alpha_sock = None
     if image is not None:
         tex = nt.nodes.new("ShaderNodeTexImage")
         tex.image = image
         tex.interpolation = "Closest"
-        tex.location = (-120, 120)
+        tex.location = (-60, 120)
         nt.links.new(tex.outputs["Color"], in_a)
+        tex_alpha_sock = tex.outputs["Alpha"]
     else:
         in_a.default_value = (1.0, 1.0, 1.0, 1.0)
 
@@ -151,10 +178,23 @@ def ps1ify_material(mat, vcol_name, gain):
             vc = nt.nodes.new("ShaderNodeAttribute")
             vc.attribute_name = vcol_name
             sock = vc.outputs["Color"]
-        vc.location = (-120, -120)
+        vc.location = (-60, -120)
         nt.links.new(sock, in_b)
     else:
         in_b.default_value = (1.0, 1.0, 1.0, 1.0)
+
+    # Texture alpha masking: transparent PSX sprites use alpha=0 for cutout pixels.
+    # Wire tex alpha through a MixShader (Transparent + Emission) so sprite
+    # borders read correctly in the panorama render.
+    if tex_alpha_sock is not None:
+        alpha_mix = nt.nodes.new("ShaderNodeMixShader"); alpha_mix.location = (600, -80)
+        transp = nt.nodes.new("ShaderNodeBsdfTransparent"); transp.location = (480, -160)
+        nt.links.new(tex_alpha_sock,              alpha_mix.inputs[0])   # Fac
+        nt.links.new(transp.outputs["BSDF"],      alpha_mix.inputs[1])   # Shader 1 (alpha=0 → transparent)
+        nt.links.new(emis.outputs["Emission"],    alpha_mix.inputs[2])   # Shader 2 (alpha=1 → emit)
+        nt.links.new(alpha_mix.outputs["Shader"], out.inputs["Surface"])
+    else:
+        nt.links.new(emis.outputs["Emission"], out.inputs["Surface"])
 
 
 def make_pano_camera():
@@ -167,7 +207,10 @@ def make_pano_camera():
         cam_data.cycles.panorama_type = 'EQUIRECTANGULAR'
     cam = bpy.data.objects.new("PSX_PanoCam", cam_data)
     bpy.context.scene.collection.objects.link(cam)
-    cam.location = bpy.context.scene.cursor.location
+    if CAMERA_POS is not None:
+        cam.location = mathutils.Vector(CAMERA_POS)
+    else:
+        cam.location = bpy.context.scene.cursor.location
     # camera looks down -Z; pitch up 90° so the equator is horizontal
     cam.rotation_euler = (math.radians(90), 0, 0)
     return cam
