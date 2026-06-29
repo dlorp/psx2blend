@@ -10,11 +10,21 @@ branch. It adds a freecam and OBJ export to DuckStation so you can pull real
 PSX scene geometry and lighting into Blender as a world/HDRI.
 
 **Capture (this fork):** enable PGXP Geometry Correction → freecam → 3D
-screenshot → OBJ/MTL + textures dumped to disk.
+screenshot → OBJ/MTL + textures + JSON sidecar (GTE-derived FOV, freecam
+position, game title) dumped to disk. Polygons are grouped by texture page in
+the OBJ for per-object Blender organization.
 
 **Post-process ([`lightgrab/`](lightgrab/README.md)):** a Python tool that
 stitches captures into a pseudo-HDR equirectangular map and generates a
-ready-to-run Blender World setup script. Works on plain 2D screenshots too.
+ready-to-run Blender World setup script. JSON sidecars are read automatically
+to pre-fill shot angles and FOV. Every HDR export also writes an `_sh9.json`
+with L2 spherical harmonic coefficients for diffuse IBL. Works on plain 2D
+screenshots too.
+
+**Blender bake ([`lightgrab/blender_psx_bake.py`](lightgrab/blender_psx_bake.py)):**
+converts PSX materials to emission shading, boosts additive-blend polys (fire,
+lamps) for accurate IBL key lights, reconnects texture alpha for sprite cutouts,
+and renders a seam-free equirectangular EXR from any point inside the scene.
 
 > The emulator core, renderer, and game-compatibility paths are unchanged
 > from upstream. Only the freecam and 3D-screenshot subsystems are new.
