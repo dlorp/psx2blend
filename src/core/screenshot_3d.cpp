@@ -1,4 +1,6 @@
 #include "screenshot_3d.h"
+#include "cpu_core.h"
+#include "freecam.h"
 #include "gpu.h"
 #include "host.h"
 #include "system.h"
@@ -21,10 +23,12 @@
 #endif
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Screenshot3D {
@@ -882,14 +886,6 @@ static void DumpTextures(const std::string& dump_directory)
 ////////////////////////////////////
 // Write OBJ/MTL
 ////////////////////////////////////
-template <class T>
-static bool VectorContains(const std::vector<T>& vec, const T& x)
-{
-  for (const auto& elem : vec)
-    if (elem == x)
-      return true;
-  return false;
-}
 
 static void FormatMtlNameForPoly(std::string& mtl_name, const Poly& poly)
 {
@@ -1003,7 +999,8 @@ static void WriteOBJ(
   const Poly* prev_poly = nullptr;
   u32 stat_obj_faces = 0;
   std::string mtl_name;
-  std::vector<std::string> mtls_already_written;
+  std::unordered_set<std::string> mtls_already_written;
+  u32 prev_tpage_key = UINT32_MAX;
 
   for (u32 poly_index = 0; poly_index != s_poly_buffer.size(); ++poly_index)
   {
@@ -1090,6 +1087,26 @@ static void WriteOBJ(
       }
     }
 
+    // g - Object group by texture page (helps Blender users isolate geometry)
+    const u32 tpage_key = poly.texture_enable
+      ? (u32(s_textures[poly.texture_index].tstate.texture_page_x_base) << 4) |
+        u32(s_textures[poly.texture_index].tstate.texture_page_y_base)
+      : UINT32_MAX - 1;  // distinct sentinel for untextured
+
+    if (tpage_key != prev_tpage_key)
+    {
+      if (poly.texture_enable)
+      {
+        const auto& ts = s_textures[poly.texture_index].tstate;
+        fmt::print(obj_fp, "g tp_{:02d}_{}\n", ts.GetTexturePageBaseX() / 64, ts.GetTexturePageBaseY() / 256);
+      }
+      else
+      {
+        fmt::print(obj_fp, "g untextured\n");
+      }
+      prev_tpage_key = tpage_key;
+    }
+
     // usemtl - Material
     const bool needs_usemtl = (
       prev_poly == nullptr ||
@@ -1103,10 +1120,10 @@ static void WriteOBJ(
       FormatMtlNameForPoly(mtl_name, poly);
       fmt::print(obj_fp, "usemtl {}\n", mtl_name);
 
-      if (!VectorContains(mtls_already_written, mtl_name))
+      if (mtls_already_written.count(mtl_name) == 0)
       {
         WriteNewmtlForPoly(mtl_fp, poly, mtl_name);
-        mtls_already_written.push_back(mtl_name);
+        mtls_already_written.insert(mtl_name);
       }
     }
 
@@ -1155,6 +1172,52 @@ static std::string GetTimestampStringForFileName()
   return fmt::format("{:%Y-%m-%d_%H-%M-%S}-{:03d}", fmt::localtime(t), millis);
 }
 
+static void WriteMetadataJSON(
+  const std::string& dump_directory,
+  const std::string& filename,
+  const std::string& timestamp
+)
+{
+  static const char* kTextureModeNames[] = {"full", "cropped", "packed"};
+  const auto fc = Freecam::GetCaptureMeta();
+
+  // hfov from GTE projection plane H register: hfov = 2*atan(160/H) in degrees.
+  // 160 = half of standard PSX 320px horizontal resolution.
+  const float H = float(CPU::g_state.gte_regs.H);
+  const float hfov_deg = H > 0.f
+    ? 2.0f * std::atan(160.0f / H) * (180.0f / 3.14159265f)
+    : 60.0f;  // safe fallback if game hasn't run RTPS yet
+
+  const std::string json_path = Path::Combine(dump_directory, fmt::format("{}.json", filename));
+  const auto json_file = FileSystem::OpenManagedCFile(json_path.c_str(), "wb");
+  if (!json_file)
+    return;
+
+  const int tm = std::max(0, std::min(s_config.texture_mode, 2));
+  fmt::print(json_file.get(),
+    "{{\n"
+    "  \"game_title\": \"{}\",\n"
+    "  \"timestamp\": \"{}\",\n"
+    "  \"texture_mode\": \"{}\",\n"
+    "  \"pgxp\": {},\n"
+    "  \"frames_captured\": {},\n"
+    "  \"freecam\": {{\n"
+    "    \"move_x\": {}, \"move_y\": {}, \"move_z\": {},\n"
+    "    \"angle_x\": {}, \"angle_y\": {}, \"angle_z\": {}\n"
+    "  }},\n"
+    "  \"gte_hfov_deg\": {:.2f}\n"
+    "}}\n",
+    System::GetGameTitle(),
+    timestamp,
+    kTextureModeNames[tm],
+    s_config.use_pgxp ? "true" : "false",
+    s_config.num_frames_to_capture,
+    fc.move_x, fc.move_y, fc.move_z,
+    fc.angle_x, fc.angle_y, fc.angle_z,
+    hfov_deg
+  );
+}
+
 ////////////////////////////////////
 // Frame End processing
 ////////////////////////////////////
@@ -1191,10 +1254,12 @@ static void TakeShot()
     return;
   }
 
-  const std::string filename = fmt::format("shot_{}", GetTimestampStringForFileName());
+  const std::string timestamp = GetTimestampStringForFileName();
+  const std::string filename = fmt::format("shot_{}", timestamp);
 
   DumpTextures(dump_directory);
   WriteOBJ(dump_directory, filename);
+  WriteMetadataJSON(dump_directory, filename, timestamp);
 
   s_shots_taken++;
 

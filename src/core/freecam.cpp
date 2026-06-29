@@ -61,6 +61,12 @@ void ApplyToVertex(s64& x, s64& y, s64& z)
   Rotate2D(s_sin_angle_z, s_cos_angle_z, x, y);
 }
 
+CaptureMeta GetCaptureMeta()
+{
+  return {s_config.move_x, s_config.move_y, s_config.move_z,
+          s_config.angle_x, s_config.angle_y, s_config.angle_z};
+}
+
 // Config is double-buffered so changes don't "tear" the frame.
 // This is the back-buffer the UI modifies.
 static Config s_ui_config;
