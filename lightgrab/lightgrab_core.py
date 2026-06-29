@@ -22,8 +22,7 @@ import os
 import math
 import json
 import dataclasses
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 import numpy as np
 import cv2
@@ -460,11 +459,18 @@ def build_gradient(shot_path: str, settings: BuildSettings) -> np.ndarray:
                       settings.sun_max_blobs)
 
 
-def save_hdr(hdr_rgb: np.ndarray, path: str) -> None:
-    """Write Radiance .hdr (Blender reads these natively)."""
+def save_hdr(hdr_rgb: np.ndarray, path: str, write_sh9: bool = True) -> None:
+    """Write Radiance .hdr (Blender reads these natively).
+
+    Also writes a sibling _sh9.json with L2 spherical harmonic coefficients
+    for use as diffuse indirect lighting in PBR workflows (write_sh9=True).
+    """
     bgr = cv2.cvtColor(hdr_rgb, cv2.COLOR_RGB2BGR)
     if not cv2.imwrite(path, bgr.astype(np.float32)):
         raise IOError(f"Failed to write {path}")
+    if write_sh9:
+        sh9_path = os.path.splitext(path)[0] + "_sh9.json"
+        save_sh9(hdr_rgb, sh9_path)
 
 
 def save_exr(hdr_rgb: np.ndarray, path: str) -> bool:
@@ -537,6 +543,85 @@ def write_blender_script(hdri_path: str, script_path: str, pixelated: bool = Tru
             hdri_path=os.path.abspath(hdri_path),
             script_name=os.path.basename(script_path),
             pixelated="True" if pixelated else "False"))
+
+
+def shot_from_sidecar(obj_path: str) -> "Shot | None":
+    """Read a DuckStation JSON sidecar and return a pre-populated Shot.
+
+    DuckStation writes <shot_name>.json beside each .obj when the JSON sidecar
+    feature is enabled (lightgrab/cpp-meta-export branch). If the sidecar is
+    absent, returns None and the caller falls back to defaults.
+
+    Angle mapping:
+      freecam angle_y  -> Shot.yaw_deg   (right-turn = positive in both)
+      freecam angle_x  -> Shot.pitch_deg (pitch up = positive in both)
+      freecam angle_z  -> Shot.roll_deg
+    """
+    json_path = os.path.splitext(obj_path)[0] + ".json"
+    if not os.path.exists(json_path):
+        return None
+    try:
+        with open(json_path) as f:
+            meta = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    fc = meta.get("freecam", {})
+    return Shot(
+        path=obj_path,
+        yaw_deg=float(fc.get("angle_y", 0)),
+        pitch_deg=float(fc.get("angle_x", 0)),
+        roll_deg=float(fc.get("angle_z", 0)),
+        hfov_deg=float(meta.get("gte_hfov_deg", 60.0)),
+    )
+
+
+def equirect_to_sh9(hdr: np.ndarray) -> list[list[float]]:
+    """Project an equirect HDR image onto 9 real L2 spherical harmonic bands.
+
+    Returns a list of 9 [R, G, B] coefficient arrays. These represent the
+    diffuse irradiance environment — what PBR renderers use for indirect
+    ambient light. More compact and physically accurate than the full HDRI
+    for diffuse-only applications.
+
+    SH basis follows the Ramamoorthi & Hanrahan (2001) normalization with
+    solid-angle weighting: c_i = integral(Y_i(dir) * L(dir) * dOmega).
+    """
+    H, W, _ = hdr.shape
+    u = (np.arange(W, dtype=np.float32) + 0.5) / W
+    v = (np.arange(H, dtype=np.float32) + 0.5) / H
+    yaw = (u - 0.5) * 2.0 * np.pi
+    pitch = (0.5 - v) * np.pi
+    yaw_g, pitch_g = np.meshgrid(yaw, pitch)
+    cp = np.cos(pitch_g)
+    x = cp * np.sin(yaw_g)
+    y = np.sin(pitch_g)
+    z = cp * np.cos(yaw_g)
+    # Solid angle: dOmega = cos(pitch) * dpitch * dyaw (equirect pixel area)
+    d_omega = np.cos(pitch_g) * (np.pi / H) * (2.0 * np.pi / W)
+    basis = [
+        np.ones_like(x) * 0.282095,           # Y_0^0
+        0.488603 * y,                           # Y_1^-1
+        0.488603 * z,                           # Y_1^0
+        0.488603 * x,                           # Y_1^1
+        1.092548 * x * y,                       # Y_2^-2
+        1.092548 * y * z,                       # Y_2^-1
+        0.315392 * (3.0 * z * z - 1.0),        # Y_2^0
+        1.092548 * x * z,                       # Y_2^1
+        0.546274 * (x * x - y * y),             # Y_2^2
+    ]
+    return [
+        ((b * d_omega)[..., None] * hdr).sum(axis=(0, 1)).tolist()
+        for b in basis
+    ]
+
+
+def save_sh9(hdr: np.ndarray, path: str) -> None:
+    """Write L2 SH9 coefficients alongside the HDR output as a JSON file."""
+    coeffs = equirect_to_sh9(hdr)
+    with open(path, "w") as f:
+        json.dump({"sh9": coeffs,
+                   "description": "9 L2 SH coefficients [R,G,B], Ramamoorthi 2001"}, f, indent=2)
 
 
 def boost_existing(path_in: str, settings: BuildSettings) -> np.ndarray:
